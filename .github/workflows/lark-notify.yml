@@ -1,0 +1,103 @@
+# 可复用工作流:向 Lark 群发送代码推送通知。
+# 调用方式见仓库 README.md。
+# 被调用时 github 上下文(仓库、分支、推送者、commit)取的都是调用方仓库的事件。
+name: Lark Notify
+
+on:
+  workflow_call:
+    secrets:
+      LARK_WEBHOOK_COMMIT_URL:
+        description: Lark 自定义机器人的 Webhook 地址。未传时跳过通知,不报错。
+        required: false
+
+# 只调 Lark Webhook,不需要读写仓库,收回 GITHUB_TOKEN 的全部权限
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send Lark message
+        env:
+          LARK_WEBHOOK_URL: ${{ secrets.LARK_WEBHOOK_COMMIT_URL }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          ACTOR: ${{ github.actor }}
+          COMMIT_MSG: ${{ github.event.head_commit.message }}
+          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_URL: ${{ github.event.head_commit.url }}
+        run: |
+          if [ -z "$LARK_WEBHOOK_URL" ]; then
+            echo "LARK_WEBHOOK_COMMIT_URL 未配置,跳过通知。"
+            exit 0
+          fi
+
+          SHORT_SHA="${COMMIT_SHA:0:7}"
+          # 仅取 commit message 的首行作为标题展示
+          COMMIT_TITLE=$(printf '%s' "$COMMIT_MSG" | head -n 1)
+          # 非 push 事件(如手动触发)没有 head_commit,给出兜底
+          [ -n "$COMMIT_TITLE" ] || COMMIT_TITLE="(无 commit 信息)"
+          [ -n "$COMMIT_URL" ] || COMMIT_URL="$SERVER_URL/$REPO/commit/$COMMIT_SHA"
+
+          # 用 jq 构造 payload,确保所有变量被正确 JSON 转义(避免 message 含引号/换行破坏 JSON)
+          PAYLOAD=$(jq -n \
+            --arg repo "$REPO" \
+            --arg branch "$BRANCH" \
+            --arg actor "$ACTOR" \
+            --arg title "$COMMIT_TITLE" \
+            --arg sha "$SHORT_SHA" \
+            --arg url "$COMMIT_URL" \
+            '{
+              msg_type: "post",
+              content: {
+                post: {
+                  zh_cn: {
+                    title: ("🚀 " + $repo + " 有新推送"),
+                    content: [
+                      [
+                        { tag: "text", text: ("分支: " + $branch) }
+                      ],
+                      [
+                        { tag: "text", text: ("推送者: " + $actor) }
+                      ],
+                      [
+                        { tag: "text", text: ("Commit: " + $title + " (") },
+                        { tag: "a", text: $sha, href: $url },
+                        { tag: "text", text: ")" }
+                      ]
+                    ]
+                  }
+                }
+              }
+            }')
+
+          RESP_FILE="${RUNNER_TEMP:-/tmp}/lark_resp.json"
+          HTTP_CODE=$(curl -sS --max-time 15 -o "$RESP_FILE" -w "%{http_code}" \
+            -X POST "$LARK_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD") || HTTP_CODE="000"
+
+          echo "HTTP $HTTP_CODE"
+          # 连接失败时没有响应文件;runner 用 bash -e 执行,这里不能让 cat 的失败中断脚本
+          cat "$RESP_FILE" 2>/dev/null || true
+          echo
+
+          # Lark 接口即使业务失败也常返回 HTTP 200,需检查响应体里的 code 字段
+          CODE=$(jq -r '.code // .StatusCode // 0' "$RESP_FILE" 2>/dev/null || echo "invalid")
+          if [ "$HTTP_CODE" != "200" ] || [ "$CODE" != "0" ]; then
+            echo "::error::Lark 通知发送失败 (HTTP $HTTP_CODE, code $CODE)"
+            exit 1
+          fi
+          echo "Lark 通知已发送。"
+
+# ── 若日后开启机器人「签名校验」(加签),需要追加 timestamp + sign ──
+# 自定义机器人加签算法:
+#   string_to_sign = "{timestamp}\n{secret}"
+#   sign = base64( HMAC-SHA256(key=string_to_sign, msg="") )
+# 步骤示例(在 workflow_call.secrets 里再声明一个,如 LARK_WEBHOOK_COMMIT_SECRET):
+#   TS=$(date +%s)
+#   STRING_TO_SIGN=$(printf '%s\n%s' "$TS" "$SECRET")
+#   SIGN=$(printf '' | openssl dgst -sha256 -hmac "$STRING_TO_SIGN" -binary | base64)
+# 然后在 payload 顶层加入: timestamp: $TS, sign: $SIGN
